@@ -265,3 +265,11 @@ next-env.d.ts
 /backend/memory
 lambda-deployment.zip
 lambda-package/
+
+
+# zip archives
+*.zip
+
+
+# ssh keys
+ssh-oracle/
