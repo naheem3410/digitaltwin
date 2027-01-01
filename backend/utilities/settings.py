@@ -30,3 +30,13 @@ class Settings(BaseSettings):
     cal_slot_url: str = ""
     cal_api_key: str = ""
     cal_api_version: str = ""
+
+    rate_limit_per_minute: int = 10
+    rate_limit_per_day: int = 50
+    rate_limit_global_per_day: int = 500
+    max_message_length: int = 2000
+    max_audio_bytes: int = 2_000_000
+
+    redis_url: str = "redis://localhost:6379"
+    # Overrides where rate limit counts are kept; empty means redis_url.
+    rate_limit_storage_url: str = ""

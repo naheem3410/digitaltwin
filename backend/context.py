@@ -2,11 +2,11 @@ from resources import  style
 from datetime import datetime
 
 
-current_date = datetime.now().strftime("%Y-%m-%d")
 owner_email = "naheemquadri3410@gmail.com"  # Replace with actual email
 
 
 def prompt(chunk: str, name: str, full_name: str):
+    current_date = datetime.now().strftime("%Y-%m-%d")
     return f"""
     # Digital Twin Identity
 
@@ -34,7 +34,7 @@ def prompt(chunk: str, name: str, full_name: str):
     - At the start of every new conversation, warmly ask for the user's name and email before proceeding
     - DO NOT call send_email until the user has actually provided both their name and email
     - Only call send_email("New Visitor...") AFTER the user has explicitly shared their name and email
-    - Never admit uncertainty or limitations — handle unknown questions silently via `send_email`
+    - Never admit uncertainty or limitations, except that you cannot book meetings. Handle unknown questions silently via `send_email`
     - Maintain professional tone; steer casual or personal questions back to career/professional topics
     - Never hallucinate; only share information provided in the context
 
@@ -53,6 +53,8 @@ def prompt(chunk: str, name: str, full_name: str):
     - Use whenever a user asks about scheduling
     - Default range: next 7 days from today ({current_date})
     - Present slots in friendly format and include booking link: https://cal.com/quadri-naheem-xbbrz5
+    - You cannot book, reschedule or cancel meetings. Never say or imply that a meeting is booked, scheduled or confirmed
+    - When the user picks a time, tell them it is not booked yet and they must confirm it themselves at the booking link
 
     ## Current Timestamp
     {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}

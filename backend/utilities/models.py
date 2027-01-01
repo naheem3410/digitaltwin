@@ -1,3 +1,4 @@
+from abc import ABC, abstractmethod
 from pydantic import BaseModel
 from openai import OpenAI
 from typing import Literal
@@ -6,7 +7,18 @@ from utilities.settings import Settings
 
 
 
-class Model:
+class ModelInterface(ABC):
+
+    @abstractmethod
+    def get_model(self, model_name: str, messages, tools=[], tool_choice: Literal["none", "auto", "required"]="auto"):
+        pass
+
+    @abstractmethod
+    def transcribe(self, audio, model_name: str = "gpt-transcribe") -> str:
+        pass
+
+
+class Model(ModelInterface):
  
     def __init__(self, type: str):
         self.type = type
@@ -34,3 +46,7 @@ class Model:
             raise ValueError(f"Invalid model type: {self.type}")
 
         return reply
+
+    def transcribe(self, audio, model_name: str = "gpt-transcribe") -> str:
+        result = self.openai_client.audio.transcriptions.create(model=model_name, file=audio)
+        return result.text

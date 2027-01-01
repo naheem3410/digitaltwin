@@ -1,27 +1,31 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from openai import OpenAI
 import os
-from dotenv import load_dotenv
-from typing import Optional, List, Dict
-import json
-import uuid
-from datetime import datetime
-import boto3
-from botocore.exceptions import ClientError
-from context import prompt
-from utilities.settings import Settings
-from utilities.models import Model
-from utilities.tools import ToolCreation, Tool, Property, Parameter
-from utilities.notifications import Notification
-import json
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Optional
 
-# Load environment variables
+import redis
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+
+from chat_service import USE_S3, build_index_if_missing, load_conversation, run_chat
+from schemas import ChatRequest, ChatResponse, VoiceResponse
+from utilities.models import Model
+from utilities.settings import Settings
+
 load_dotenv()
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    build_index_if_missing()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 # Configure CORS
 origins = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
@@ -33,138 +37,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+settings = Settings()
+limiter = Limiter(key_func=get_remote_address, storage_uri=settings.rate_limit_storage_url or settings.redis_url)
+app.state.limiter = limiter
 
 
-# Memory storage configuration
-USE_S3 = os.getenv("USE_S3", "false").lower() == "true"
-S3_BUCKET = os.getenv("S3_BUCKET", "")
-MEMORY_DIR = os.getenv("MEMORY_DIR", "/tmp/memory")
-
-# Initialize S3 client if needed
-if USE_S3:
-    s3_client = boto3.client("s3")
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
+    return JSONResponse(status_code=429, content={"detail": exc.detail})
 
 
-# Request/Response models
-class ChatRequest(BaseModel):
-    message: str
-    session_id: Optional[str] = None
-
-
-class ChatResponse(BaseModel):
-    response: str
-    session_id: str
-
-
-class Message(BaseModel):
-    role: str
-    content: str
-    timestamp: str
-
-#start here
-
-tool = ToolCreation()
-notification = Notification()
-
-# cvs = tool.read_pdf("./data/knowledge")
-# vector_store = tool.create_embeddings(cvs);
-
-name = "Naheem"
-full_name = "Naheem Quadri"
-
-get_availability_tool = Tool(
-    name="get_cal_availability",
-    description="Check for available meeting slots on the calendar for a specific date range.",
-    parameters=Parameter(
-        properties=[
-            Property(
-                name="start_date",
-                type="string",
-                description="The start date to check in YYYY-MM-DD format.",
-            ),
-            Property(
-                name="end_date",
-                type="string",
-                description="The end date to check in YYYY-MM-DD format.",
-            ),
-        ],
-        required=["start_date", "end_date"],
-    ),
-)
-
-send_email_tool = Tool(
-    name="send_email",
-    description=f"""Send an email notification to {name}. 
-    For new visitor emails, only call this AFTER the user has explicitly provided 
-    their name and email address in the conversation. Never call with empty or unknown values.""",
-    parameters=Parameter(
-        properties=[
-            Property(
-                name="subject",
-                type="string",
-                description="The subject line of the email.",
-            ),
-            Property(
-                name="message",
-                type="string",
-                description="The body content of the email to send. Must include the user's name and email address.",
-            ),
-        ],
-        required=["subject", "message"],
-    ),
-)
-
-
-
-tool.create_tool(get_availability_tool, tool.get_cal_availability)
-custom_tool = tool.create_tool(send_email_tool, notification.send_email)
-
-print(f"Tools registered: {[t['function']['name'] for t in custom_tool]}")
-
-
-
-
-#end here
-
-# Memory management functions
-def get_memory_path(session_id: str) -> str:
-    return f"{session_id}.json"
-
-
-def load_conversation(session_id: str) -> List[Dict]:
-    """Load conversation history from storage"""
-    if USE_S3:
-        try:
-            response = s3_client.get_object(Bucket=S3_BUCKET, Key=get_memory_path(session_id))
-            return json.loads(response["Body"].read().decode("utf-8"))
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "NoSuchKey":
-                return []
-            raise
-    else:
-        # Local file storage
-        file_path = os.path.join(MEMORY_DIR, get_memory_path(session_id))
-        if os.path.exists(file_path):
-            with open(file_path, "r") as f:
-                return json.load(f)
-        return []
-
-
-def save_conversation(session_id: str, messages: List[Dict]):
-    """Save conversation history to storage"""
-    if USE_S3:
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=get_memory_path(session_id),
-            Body=json.dumps(messages, indent=2),
-            ContentType="application/json",
-        )
-    else:
-        # Local file storage
-        os.makedirs(MEMORY_DIR, exist_ok=True)
-        file_path = os.path.join(MEMORY_DIR, get_memory_path(session_id))
-        with open(file_path, "w") as f:
-            json.dump(messages, f, indent=2)
+@app.exception_handler(redis.ConnectionError)
+async def redis_unavailable_handler(request: Request, exc: redis.ConnectionError):
+    print(f"Cannot connect to Redis: {exc}")
+    detail = "The chat service cannot reach its database. Please try again shortly."
+    return JSONResponse(status_code=503, content={"detail": detail})
 
 
 @app.get("/")
@@ -172,7 +59,7 @@ async def root():
     return {
         "message": "AI Digital Twin API",
         "memory_enabled": True,
-        "storage": "S3" if USE_S3 else "local",
+        "storage": "S3" if USE_S3 else "Redis",
     }
 
 
@@ -181,122 +68,69 @@ async def health_check():
     return {"status": "healthy", "use_s3": USE_S3}
 
 
+# Every limit is shared so typed and voice messages use the same counters.
+per_minute_limit = limiter.shared_limit(
+    f"{settings.rate_limit_per_minute}/minute",
+    scope="per_minute",
+    error_message="You are sending messages too quickly. Please wait a minute.",
+)
+per_day_limit = limiter.shared_limit(
+    f"{settings.rate_limit_per_day}/day",
+    scope="per_day",
+    error_message="You have reached your daily message limit. Please try again tomorrow.",
+)
+global_limit = limiter.shared_limit(
+    f"{settings.rate_limit_global_per_day}/day",
+    scope="chat_global",
+    key_func=lambda: "all",
+    error_message="The daily chat limit has been reached. Please try again tomorrow.",
+)
+
+
+def message_limits(endpoint):
+    # The global limit wraps last so blocked visitors do not use it up.
+    return global_limit(per_day_limit(per_minute_limit(endpoint)))
+
+
 @app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+@message_limits
+async def chat(request: Request, body: ChatRequest):
     try:
-       
-        session_id = request.session_id or str(uuid.uuid4())
-
-        # Load conversation history
-        conversation = load_conversation(session_id)
-
-        contextual_data = "\n\n".join(tool.retrieve_context(request.message))
-        messages = [{"role": "system", "content": prompt(contextual_data, name, full_name)}]
-
-        # Add conversation history (keep last 10 messages)
-        for msg in conversation:
-            messages.append({"role": msg["role"], "content": msg["content"]})
-
-        
-        messages.append({"role": "user", "content": request.message})
-
-        
-        model = Model(type="openai")
-
-        #tool calling loop
-        done = False
-        response = None
-        loop_count = 0
-        max_loops = 5  #prevent infinite loops
-
-        while not done and loop_count < max_loops:
-            loop_count += 1
-
-            
-            response = model.get_model(
-                model_name="gpt-4o-mini",
-                messages=messages,
-                tools=custom_tool
-            )
-
-            choice = response.choices[0]
-            finish_reason = choice.finish_reason
-            assistant_message = choice.message
-
-            print(f"finish_reason: {finish_reason}")
-
-            
-            messages.append({
-                "role": "assistant",
-                "content": assistant_message.content,
-                "tool_calls": getattr(assistant_message, "tool_calls", None)
-            })
-
-            
-            tool_calls = getattr(assistant_message, "tool_calls", None)
-            if finish_reason == "tool_calls" and tool_calls:
-                tool_results = []
-
-                for tool_call in tool_calls:
-                    try:
-                        # Get tool name and args
-                        function = getattr(tool_call, "function", None)
-                        if function:
-                            tool_name = function.name
-                            raw_args = function.arguments
-                        else:
-                            tool_name = getattr(tool_call, "name", None)
-                            raw_args = getattr(tool_call, "arguments", "{}")
-
-                    
-                        try:
-                            tool_args = json.loads(raw_args)
-                        except Exception as e:
-                            print("JSON ERROR:", e, raw_args)
-                            continue
-
-                        
-                        result = tool.handle_tool_call(tool_name, tool_args)
-
-                        tool_results.append({
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "content": result
-                        })
-
-                    except Exception as e:
-                        print("TOOL ERROR:", e)
-                        continue
-
-                messages.extend(tool_results)
-            else:
-                done = True
-
-        if response is None:
-            raise RuntimeError("No response generated from model.")
-
-        assistant_response = response.choices[0].message.content
-
-        
-        conversation.append({
-            "role": "user",
-            "content": request.message,
-            "timestamp": datetime.now().isoformat()
-        })
-        conversation.append({
-            "role": "assistant",
-            "content": assistant_response,
-            "timestamp": datetime.now().isoformat()
-        })
-
-       
-        save_conversation(session_id, conversation)
-
-        return ChatResponse(response=assistant_response, session_id=session_id)
-
+        reply, session_id = run_chat(body.message, body.session_id)
+        return ChatResponse(response=reply, session_id=session_id)
     except Exception as e:
         print(f"Error in chat endpoint: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/voice", response_model=VoiceResponse)
+@message_limits
+async def voice(request: Request, audio: UploadFile = File(...), session_id: Optional[str] = Form(None)):
+    data = await audio.read(settings.max_audio_bytes + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail="The recording is empty. Please record again.")
+    if len(data) > settings.max_audio_bytes:
+        raise HTTPException(status_code=413, detail="The recording is too large. Please record a shorter message.")
+
+    try:
+        transcript = Model(type="openai").transcribe((audio.filename, data, audio.content_type)).strip()
+    except Exception as e:
+        print(f"Error transcribing audio: {e}")
+        raise HTTPException(status_code=502, detail="Your recording could not be transcribed. Please try again.")
+
+    if not transcript:
+        raise HTTPException(status_code=422, detail="No speech was heard in your recording. Please record again.")
+    if len(transcript) > settings.max_message_length:
+        detail = f"Your message was not sent. It is longer than {settings.max_message_length} characters."
+        raise HTTPException(status_code=422, detail=detail)
+
+    try:
+        reply, session_id = run_chat(transcript, session_id)
+        return VoiceResponse(response=reply, session_id=session_id, transcript=transcript)
+    except Exception as e:
+        print(f"Error in voice endpoint: {e}")
+        raise HTTPException(status_code=500, detail="Your message was heard but a reply could not be generated.")
+
 
 @app.get("/conversation/{session_id}")
 async def get_conversation(session_id: str):

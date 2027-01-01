@@ -1,7 +1,12 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
-import { Send, Bot, User, Sparkles } from 'lucide-react';
+import { Send, Bot, User, Sparkles, Mic, Square } from 'lucide-react';
+import { apiBaseUrl } from '@/utils/api';
+import { ChatError, chatErrorMessage } from '@/utils/chatError';
+import { MAX_RECORDING_MS, microphoneErrorMessage, recordingFileName } from '@/utils/voice';
+
+const API_URL = apiBaseUrl(process.env.NODE_ENV);
 
 interface Message {
     id: string;
@@ -15,6 +20,8 @@ export default function Twin() {
     const [input, setInput] = useState('');
     const [isLoading, setIsLoading] = useState(false);
     const [sessionId, setSessionId] = useState<string>('');
+    const [isRecording, setIsRecording] = useState(false);
+    const recorderRef = useRef<MediaRecorder | null>(null);
     const messagesEndRef = useRef<HTMLDivElement>(null);
 
     const scrollToBottom = () => {
@@ -25,23 +32,44 @@ export default function Twin() {
         scrollToBottom();
     }, [messages]);
 
+    const addMessage = (role: Message['role'], content: string) => {
+        const id = `${Date.now()}-${Math.random()}`;
+        setMessages((prev) => [...prev, { id, role, content, timestamp: new Date() }]);
+        return id;
+    };
+
+    const showError = (error: unknown) => {
+        console.error('Error:', error);
+        addMessage(
+            'assistant',
+            error instanceof ChatError
+                ? error.message
+                : 'Could not reach the server. Check your connection and try again.',
+        );
+    };
+
+    const request = async (path: string, options: RequestInit) => {
+        const response = await fetch(`${API_URL}${path}`, { method: 'POST', ...options });
+
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new ChatError(chatErrorMessage(response.status, body.detail));
+        }
+
+        const data = await response.json();
+        setSessionId(data.session_id);
+        return data;
+    };
+
     const sendMessage = async () => {
         if (!input.trim() || isLoading) return;
 
-        const userMessage: Message = {
-            id: Date.now().toString(),
-            role: 'user',
-            content: input,
-            timestamp: new Date(),
-        };
-
-        setMessages((prev) => [...prev, userMessage]);
+        addMessage('user', input);
         setInput('');
         setIsLoading(true);
 
         try {
-            const response = await fetch('https://fhzlubqi1d.execute-api.us-east-1.amazonaws.com/chat', {
-                method: 'POST',
+            const data = await request('/chat', {
                 headers: {
                     'Content-Type': 'application/json',
                 },
@@ -50,35 +78,62 @@ export default function Twin() {
                     session_id: sessionId || undefined,
                 }),
             });
-
-            if (!response.ok) throw new Error('Failed to send message');
-
-            const data = await response.json();
-
-            if (!sessionId) {
-                setSessionId(data.session_id);
-            }
-
-            const assistantMessage: Message = {
-                id: (Date.now() + 1).toString(),
-                role: 'assistant',
-                content: data.response,
-                timestamp: new Date(),
-            };
-
-            setMessages((prev) => [...prev, assistantMessage]);
+            addMessage('assistant', data.response);
         } catch (error) {
-            console.error('Error:', error);
-            const errorMessage: Message = {
-                id: (Date.now() + 1).toString(),
-                role: 'assistant',
-                content: 'Sorry, I encountered an error. Please try again.',
-                timestamp: new Date(),
-            };
-            setMessages((prev) => [...prev, errorMessage]);
+            showError(error);
         } finally {
             setIsLoading(false);
         }
+    };
+
+    const sendVoice = async (audio: Blob) => {
+        const pendingId = addMessage('user', 'Sending voice message...');
+        setIsLoading(true);
+
+        const form = new FormData();
+        form.append('audio', audio, recordingFileName(audio.type));
+        if (sessionId) form.append('session_id', sessionId);
+
+        try {
+            const data = await request('/voice', { body: form });
+            setMessages((prev) =>
+                prev.map((message) => (message.id === pendingId ? { ...message, content: data.transcript } : message)),
+            );
+            addMessage('assistant', data.response);
+        } catch (error) {
+            setMessages((prev) => prev.filter((message) => message.id !== pendingId));
+            showError(error);
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const startRecording = async () => {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const recorder = new MediaRecorder(stream);
+            const chunks: Blob[] = [];
+            const timeout = setTimeout(() => recorder.stop(), MAX_RECORDING_MS);
+
+            recorder.ondataavailable = (event) => chunks.push(event.data);
+            recorder.onstop = () => {
+                clearTimeout(timeout);
+                stream.getTracks().forEach((track) => track.stop());
+                setIsRecording(false);
+                sendVoice(new Blob(chunks, { type: recorder.mimeType }));
+            };
+
+            recorder.start();
+            recorderRef.current = recorder;
+            setIsRecording(true);
+        } catch (error) {
+            addMessage('assistant', microphoneErrorMessage((error as Error).name));
+        }
+    };
+
+    const toggleRecording = () => {
+        if (isRecording) recorderRef.current?.stop();
+        else startRecording();
     };
 
     const handleKeyPress = (e: React.KeyboardEvent) => {
@@ -195,13 +250,23 @@ export default function Twin() {
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
                         onKeyDown={handleKeyPress}
-                        placeholder="Ask me anything..."
-                        className="w-full pl-6 pr-14 py-4 bg-slate-50 border border-slate-200 rounded-full focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 focus:bg-white transition-all shadow-sm text-slate-700 placeholder:text-slate-400"
-                        disabled={isLoading}
+                        placeholder={isRecording ? 'Recording, press stop to send' : 'Ask me anything...'}
+                        className="w-full pl-6 pr-28 py-4 bg-slate-50 border border-slate-200 rounded-full focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 focus:bg-white transition-all shadow-sm text-slate-700 placeholder:text-slate-400"
+                        disabled={isLoading || isRecording}
                     />
                     <button
+                        onClick={toggleRecording}
+                        disabled={isLoading}
+                        aria-label={isRecording ? 'Stop recording and send' : 'Record a voice message'}
+                        className={`absolute right-14 p-2.5 rounded-full focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all ${
+                            isRecording ? 'bg-red-600 text-white animate-pulse' : 'text-slate-500 hover:bg-slate-200'
+                        }`}
+                    >
+                        {isRecording ? <Square className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                    </button>
+                    <button
                         onClick={sendMessage}
-                        disabled={!input.trim() || isLoading}
+                        disabled={!input.trim() || isLoading || isRecording}
                         className="absolute right-2 p-2.5 bg-indigo-600 text-white rounded-full hover:bg-indigo-700 hover:scale-105 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:opacity-50 disabled:hover:scale-100 disabled:hover:shadow-none disabled:cursor-not-allowed transition-all"
                     >
                         <Send className="w-5 h-5 ml-0.5" />

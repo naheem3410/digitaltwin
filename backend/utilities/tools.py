@@ -5,28 +5,20 @@ import json
 import logging
 from typing import Callable
 import PyPDF2
-import os
 from pathlib import Path
-from chromadb import PersistentClient
-from langchain_chroma import Chroma
+import redis
+from langchain_redis import RedisConfig, RedisVectorStore
 from langchain_core.documents import Document
 import requests
 from utilities.settings import Settings
 from utilities.models import Model
 from langchain_openai import OpenAIEmbeddings
-import shutil
-from chromadb.config import Settings as ChromaSettings
 
 
-# collection_name = "cvs"
+INDEX_NAME = "cv_chunks"
+EMBEDDING_DIMENSIONS = 1536
 
-DB_NAME = "data/vector_db"
-
-# embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-# # embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-# vectorstore = Chroma(persist_directory=DB_NAME, embedding_function=embeddings)
-
-RETRIEVAL_K = 2
+RETRIEVAL_K = 10
 
 class Property(BaseModel):
     name: str
@@ -53,7 +45,6 @@ class ToolCreation:
         self._tool_call: list[dict[str, Any]] = []
         self._tool_registry: dict[str, Callable] = {}
         self._logger = logging.getLogger(__name__)
-        self.chunk_ratio:float = 0.2
         self.settings = Settings()
         self.model = Model(type="openrouter")
         self.model_name = "meta-llama/Llama-3.1-70B-Instruct"
@@ -79,10 +70,8 @@ class ToolCreation:
 
         if details.name not in existing_names:
             self._tool_call.append({"type": "function", "function": tool})
+            return self._tool_call
 
-        self._tool_call.append({"type": "function", "function": tool})
-
-        
         return self._tool_call
 
 
@@ -98,51 +87,32 @@ class ToolCreation:
 
     
     def read_pdf(self, file_path: str) -> list[str]:
-        chunks:list[str] = []
-        prior_overlap:str = ""
+        chunks: list[str] = []
         for path in Path(file_path).glob("*.pdf"):
             with open(path, "rb") as file:
-                reader = PyPDF2.PdfReader(file)
-                for page in reader.pages:
-                    page_text = page.extract_text()
-                    if page_text:
-                        page_text = page_text.strip()
-                        extract = prior_overlap + page_text
-                        chunks.append(extract)
-                        overlap_size = int(len(extract) * self.chunk_ratio)
-                        prior_overlap = extract[-overlap_size:] if overlap_size > 0 else ""
-                    else:
-                        continue
+                pages = [page.extract_text() for page in PyPDF2.PdfReader(file).pages]
+            text = "\n".join(page.strip() for page in pages if page and page.strip())
+            if text:
+                chunks.append(text)
         return chunks
 
-    
+    def index_exists(self) -> bool:
+        client = redis.Redis.from_url(self.settings.redis_url)
+        try:
+            return int(client.ft(INDEX_NAME).info()["num_docs"]) > 0
+        except redis.ResponseError:
+            return False
+
     def create_embeddings(self, chunks):
-        
-        embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-        
-        docs = [Document(page_content=chunk) for chunk in chunks]
-
-        if os.path.exists(DB_NAME):
-            Chroma(persist_directory=DB_NAME, embedding_function=embeddings).delete_collection()
-
-        vectorstore = Chroma.from_documents(
-            documents=docs, embedding=embeddings, persist_directory=DB_NAME
-        )
-
-        collection = vectorstore._collection
-        count = collection.count()
-        
-        self.retriever = vectorstore.as_retriever() 
-        print(f"There are {count:,} vectors in the vector store")
-        
+        vectorstore = self.get_vectorstore()
+        vectorstore.add_texts(chunks)
+        print(f"Indexed {len(chunks)} chunks in Redis")
         return vectorstore
 
     def retrieve_context(self, query: str) -> list[str]:
         vectorstore = self.get_vectorstore()
         docs = vectorstore.similarity_search(query, k=RETRIEVAL_K)
         return [doc.page_content for doc in docs]
-
-   
 
     def get_cal_availability(self,start_date, end_date):
         
@@ -214,18 +184,9 @@ class ToolCreation:
         return result.choices[0].message.content
 
     def get_vectorstore(self):
-        source_db = "./data/vector_db" 
-        tmp_db = "/tmp/vector_db" 
-        
-        
-        if not os.path.exists(tmp_db):
-            print("Copying pre-built database to /tmp...")
-            shutil.copytree(source_db, tmp_db)
-        
-        embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-        
-        return Chroma(
-            persist_directory=tmp_db, 
-            embedding_function=embeddings,
-            client_settings=ChromaSettings(anonymized_telemetry=False)
+        config = RedisConfig(
+            index_name=INDEX_NAME,
+            redis_url=self.settings.redis_url,
+            embedding_dimensions=EMBEDDING_DIMENSIONS,
         )
+        return RedisVectorStore(OpenAIEmbeddings(model="text-embedding-3-small"), config=config)
